@@ -5563,6 +5563,78 @@ async function publicMenuItemExists(itemId) {
   return false;
 }
 
+function menuSlugSegmentFromPath(pathname) {
+  const match = String(pathname || '').match(/^\/menu\/([^/]+)$/);
+  return match ? match[1] : '';
+}
+
+// Exactly one item whose sitemap slug equals the path segment. Zero or many → no redirect.
+function findUniqueMenuItemBySlug(items, slug) {
+  const wanted = String(slug || '');
+  if (!wanted) return null;
+  let match = null;
+  const seen = new Set();
+  for (const item of items || []) {
+    if (!item?.id || !item?.name) continue;
+    if (slugifySeoName(item.name) !== wanted) continue;
+    const id = String(item.id);
+    if (seen.has(id)) continue;
+    if (match) return null;
+    seen.add(id);
+    match = { id, name: item.name };
+  }
+  return match;
+}
+
+function legacyMenuSlugRedirectPath(pathname, items) {
+  if (!items) return '';
+  const slug = menuSlugSegmentFromPath(pathname);
+  if (!slug) return '';
+  const match = findUniqueMenuItemBySlug(items, slug);
+  if (!match) return '';
+  const target = `/menu/${slugifySeoName(match.name)}-${match.id}`;
+  if (target === pathname) return '';
+  return target;
+}
+
+// Same sources and filters as the sitemap. null means the lookup could not run.
+async function loadPublicMenuItemsForSlugLookup() {
+  if (!db) return null;
+  const items = [];
+  let sawSource = false;
+  try {
+    const [rows] = await db.query(
+      'SELECT id, name FROM menu_items WHERE is_available IS NULL OR is_available = 1 LIMIT 5000'
+    );
+    sawSource = true;
+    for (const row of rows || []) {
+      if (row?.id && row?.name) items.push({ id: row.id, name: row.name });
+    }
+  } catch (_) { /* menu_items unavailable */ }
+  try {
+    const [cacheRows] = await db.query('SELECT payload FROM clover_menu_cache');
+    sawSource = true;
+    for (const row of cacheRows || []) {
+      try {
+        const payload = JSON.parse(row.payload || '{}');
+        for (const item of payload.items || []) {
+          if (item?.id && item?.name) items.push({ id: item.id, name: item.name });
+        }
+      } catch (_) { /* ignore bad cache rows */ }
+    }
+  } catch (_) { /* cache unavailable */ }
+  return sawSource ? items : null;
+}
+
+// itemExists null (database unavailable) keeps today's SPA response for id-shaped URLs.
+function resolveMenuItemRequest(pathname, itemExists, items) {
+  const itemId = extractMenuItemIdFromPath(pathname);
+  if (itemId && itemExists !== false) return { action: 'spa' };
+  const target = legacyMenuSlugRedirectPath(pathname, items);
+  if (target) return { action: 'redirect', target };
+  return { action: 'notfound' };
+}
+
 app.get('*', async (req, res) => {
   const indexHtml = path.join(__dirname, 'build', 'index.html');
   const pathname = req.path || '/';
@@ -5574,15 +5646,22 @@ app.get('*', async (req, res) => {
 
   if (pathname.startsWith('/menu/')) {
     const itemId = extractMenuItemIdFromPath(pathname);
-    if (!itemId) {
-      return sendSpaNotFound(res, indexHtml, pathname);
+    let itemExists = false;
+    if (itemId) {
+      itemExists = await publicMenuItemExists(itemId);
     }
-    const exists = await publicMenuItemExists(itemId);
-    if (exists === false) {
-      return sendSpaNotFound(res, indexHtml, pathname);
+    let items = null;
+    if (!(itemId && itemExists !== false)) {
+      try {
+        items = await loadPublicMenuItemsForSlugLookup();
+      } catch (_) {
+        items = null;
+      }
     }
-    // exists === true or null (DB unavailable): serve as normal SPA route
-    return sendSpaIndex(res, indexHtml, pathname);
+    const decision = resolveMenuItemRequest(pathname, itemExists, items);
+    if (decision.action === 'spa') return sendSpaIndex(res, indexHtml, pathname);
+    if (decision.action === 'redirect') return res.redirect(301, decision.target);
+    return sendSpaNotFound(res, indexHtml, pathname);
   }
 
   if (isKnownSpaRoute(pathname)) {
